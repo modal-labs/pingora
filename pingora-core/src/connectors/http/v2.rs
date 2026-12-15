@@ -580,6 +580,11 @@ impl Connector {
 // The connection window caps the total across all streams on the connection.
 const H2_CONNECTION_WINDOW_SIZE: u32 = 1 << 23;
 const H2_STREAM_WINDOW_SIZE: u32 = 1 << 20;
+// Budget for the framing overhead of received DATA frames smaller than 256 bytes. Increasing
+// because under the default budget we close connections for some responses made of many small 
+// frames, such as server-sent events, ,so the budget covers a full connection window of them.
+// Once we update h2 to include h2#1016, which fixes this, we can revert this to the default.
+const H2_DATA_FRAME_BUDGET: usize = 1 << 26;
 
 pub async fn handshake(
     stream: Stream,
@@ -620,6 +625,7 @@ pub async fn handshake(
         // streams count toward a lifetime per-connection reset cap; hitting it
         // sends GOAWAY and kills unrelated in-flight streams.
         .max_local_error_reset_streams(None)
+        .data_frame_budget(H2_DATA_FRAME_BUDGET)
         .handshake(stream)
         .await
         .or_err(HandshakeError, "during H2 handshake")?;
