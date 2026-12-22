@@ -127,7 +127,9 @@ where
         }
 
         match ret {
-            Ok((downstream_can_reuse, _upstream)) => (downstream_can_reuse, true, None),
+            Ok((downstream_can_reuse, upstream_can_reuse)) => {
+                (downstream_can_reuse, upstream_can_reuse, None)
+            }
             Err(e) => (false, false, Some(e)),
         }
     }
@@ -187,7 +189,7 @@ where
         client_session: &mut HttpSessionV1,
         tx: mpsc::Sender<HttpTask>,
         mut rx: mpsc::Receiver<HttpTask>,
-    ) -> Result<()>
+    ) -> Result<bool>
     where
         SV: ProxyHttp + Send + Sync,
         SV::CTX: Send + Sync,
@@ -200,6 +202,11 @@ where
         /* duplex mode, wait for either to complete */
         while !request_done || !response_done {
             tokio::select! {
+                // If the downstream ended at the headers, an unfinished response
+                // can block forever. The unread bytes preclude connection reuse.
+                _ = tx.closed(), if request_done && !response_done && !upgraded => {
+                    return Ok(false);
+                }
                 res = client_session.read_response_task(), if !response_done => {
                     match res {
                         Ok(task) => {
@@ -225,7 +232,11 @@ where
                             // So that this function could read the rest events from rx including
                             // the closure, then exit.
                             if result.is_err() && !client_session.was_upgraded() {
-                                return result;
+                                // A completed downstream may close the pipe mid-read.
+                                if request_done {
+                                    return Ok(false);
+                                }
+                                result?;
                             }
                         },
                         Err(e) => {
@@ -233,7 +244,7 @@ where
                             // Don't care if send fails: downstream already gone
                             let _ = tx.send(HttpTask::Failed(send_error.unwrap_or(e).into_up())).await;
                             // Downstream should consume all remaining data and handle the error
-                            return Ok(())
+                            return Ok(false)
                         }
                     }
                 },
@@ -264,7 +275,7 @@ where
             }
         }
 
-        Ok(())
+        Ok(true)
     }
 
     // todo use this function to replace bidirection_1to2()
@@ -347,7 +358,7 @@ where
          * Usually there is no request body to read for cacheable request
          */
         while !downstream_state.is_done()
-            || !response_state.is_done()
+            || (!response_state.is_done() && !session.h2_delivery_complete())
             || downstream_custom_read && !downstream_state.is_errored()
             || downstream_custom_write
         {

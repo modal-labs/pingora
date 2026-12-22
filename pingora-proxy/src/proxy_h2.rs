@@ -186,6 +186,7 @@ where
 
         /* read downstream body and upstream response at the same time */
 
+        let reader = &mut *client_session;
         let ret = tokio::try_join!(
             self.bidirection_down_to_up(
                 session,
@@ -195,7 +196,14 @@ where
                 write_timeout,
                 &mut downstream_custom_message_writer
             ),
-            pipe_up_to_down_response(client_session, tx)
+            async move {
+                // The downstream loop drops rx once delivery and upload are done.
+                tokio::select! {
+                    biased;
+                    _ = tx.closed() => Ok(()),
+                    result = pipe_up_to_down_response(reader, tx.clone()) => result,
+                }
+            }
         );
 
         if let Some(custom_session) = session.downstream_session.as_custom_mut() {
@@ -211,7 +219,23 @@ where
         }
 
         match ret {
-            Ok((downstream_can_reuse, _upstream)) => (downstream_can_reuse, None),
+            Ok((downstream_can_reuse, _upstream)) => {
+                if !client_session.response_finished() && session.h2_delivery_complete() {
+                    // A reset can discard queued request DATA. After an upload,
+                    // give the peer a bounded chance to consume it and end its
+                    // response. The deadline covers the entire drain.
+                    if !body_empty {
+                        let drain = async {
+                            while let Ok(Some(_)) = client_session.read_response_body().await {}
+                        };
+                        let _ = tokio::time::timeout(Duration::from_secs(1), drain).await;
+                    }
+                    if !client_session.response_finished() {
+                        client_body.send_reset(h2::Reason::CANCEL);
+                    }
+                }
+                (downstream_can_reuse, None)
+            }
             Err(e) => {
                 // On application level upstream read timeouts, send RST_STREAM CANCEL,
                 // we know we have not received END_STREAM at this point since we read timed out.
@@ -327,7 +351,7 @@ where
          * see the Same function for h1 for more comments
          */
         while !downstream_state.is_done()
-            || !response_state.is_done()
+            || (!response_state.is_done() && !session.h2_delivery_complete())
             || downstream_custom_read && !downstream_state.is_errored()
             || downstream_custom_write
         {
