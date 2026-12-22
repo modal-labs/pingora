@@ -102,6 +102,7 @@ where
 
         session.as_mut().enable_retry_buffering();
 
+        let h2_downstream = session.downstream_session.is_http2();
         // start bi-directional streaming
         let ret = tokio::try_join!(
             self.proxy_handle_downstream(
@@ -111,7 +112,7 @@ where
                 ctx,
                 &mut downstream_custom_message_writer
             ),
-            self.proxy_handle_upstream(client_session, tx_upstream, rx_downstream),
+            self.proxy_handle_upstream(client_session, tx_upstream, rx_downstream, h2_downstream),
         );
 
         if let Some(custom_session) = session.downstream_session.as_custom_mut() {
@@ -127,7 +128,9 @@ where
         }
 
         match ret {
-            Ok((downstream_can_reuse, _upstream)) => (downstream_can_reuse, true, None),
+            Ok((downstream_can_reuse, upstream_can_reuse)) => {
+                (downstream_can_reuse, upstream_can_reuse, None)
+            }
             Err(e) => (false, false, Some(e)),
         }
     }
@@ -187,7 +190,8 @@ where
         client_session: &mut HttpSessionV1,
         tx: mpsc::Sender<HttpTask>,
         mut rx: mpsc::Receiver<HttpTask>,
-    ) -> Result<()>
+        h2_downstream: bool,
+    ) -> Result<bool>
     where
         SV: ProxyHttp + Send + Sync,
         SV::CTX: Send + Sync,
@@ -200,6 +204,11 @@ where
         /* duplex mode, wait for either to complete */
         while !request_done || !response_done {
             tokio::select! {
+                // If the downstream ended at the headers, an unfinished response
+                // can block forever. The unread bytes preclude connection reuse.
+                _ = tx.closed(), if h2_downstream && request_done && !response_done && !upgraded => {
+                    return Ok(false);
+                }
                 res = client_session.read_response_task(), if !response_done => {
                     match res {
                         Ok(task) => {
@@ -225,7 +234,11 @@ where
                             // So that this function could read the rest events from rx including
                             // the closure, then exit.
                             if result.is_err() && !client_session.was_upgraded() {
-                                return result;
+                                // A completed downstream may close the pipe mid-read.
+                                if h2_downstream && request_done {
+                                    return Ok(false);
+                                }
+                                result?;
                             }
                         },
                         Err(e) => {
@@ -233,7 +246,7 @@ where
                             // Don't care if send fails: downstream already gone
                             let _ = tx.send(HttpTask::Failed(send_error.unwrap_or(e).into_up())).await;
                             // Downstream should consume all remaining data and handle the error
-                            return Ok(())
+                            return Ok(false)
                         }
                     }
                 },
@@ -264,7 +277,7 @@ where
             }
         }
 
-        Ok(())
+        Ok(true)
     }
 
     // todo use this function to replace bidirection_1to2()
@@ -484,7 +497,7 @@ where
 
                         // set to downstream
                         let upgraded = session.was_upgraded();
-                        let response_done = session.write_response_tasks(filtered_tasks).await?;
+                        let response_done = session.write_proxy_tasks(filtered_tasks,true).await?;
                         if !upgraded && session.was_upgraded() && downstream_state.can_poll() {
                             // just upgraded, the downstream state should be reset to continue to
                             // poll body

@@ -186,6 +186,7 @@ where
 
         /* read downstream body and upstream response at the same time */
 
+        let h2_downstream = session.downstream_session.is_http2();
         let ret = tokio::try_join!(
             self.bidirection_down_to_up(
                 session,
@@ -195,7 +196,14 @@ where
                 write_timeout,
                 &mut downstream_custom_message_writer
             ),
-            pipe_up_to_down_response(client_session, tx)
+            async move {
+                // The downstream loop drops rx once delivery and upload are done.
+                tokio::select! {
+                    biased;
+                    _ = tx.closed(), if h2_downstream => Ok(()),
+                    result = pipe_up_to_down_response(client_session, tx.clone()) => result,
+                }
+            }
         );
 
         if let Some(custom_session) = session.downstream_session.as_custom_mut() {
@@ -445,7 +453,7 @@ where
                             continue;
                         }
 
-                        let response_done = session.write_response_tasks(filtered_tasks).await?;
+                        let response_done = session.write_proxy_tasks(filtered_tasks,true).await?;
                         if session.was_upgraded() {
                             // it is very weird if the downstream session decides to upgrade
                             // since the client h2 session cannot, return an error on this case
