@@ -634,6 +634,8 @@ impl HttpSession {
     /// # the `end` flag
     /// `end` marks the end of this session.
     /// If the `end` flag is set, no more header or body can be sent to the client.
+    /// Final responses to HEAD and responses with status 204, 205 or 304
+    /// always end at the headers.
     pub fn write_response_header(
         &mut self,
         mut header: Box<ResponseHeader>,
@@ -667,6 +669,22 @@ impl HttpSession {
         header.remove_header(&HeaderName::from_static("keep-alive"));
         header.remove_header(&HeaderName::from_static("proxy-connection"));
 
+        // A streaming upstream can leave a bodyless response open. Preserve
+        // representation lengths on HEAD and 304 (RFC 9110 section 8.6).
+        let bodyless = self.request_header.method == http::Method::HEAD
+            || matches!(
+                header.status,
+                StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT | StatusCode::NOT_MODIFIED
+            );
+        if bodyless {
+            header.remove_header(&header::TRAILER);
+            if header.status == StatusCode::NO_CONTENT {
+                header.remove_header(&header::CONTENT_LENGTH);
+            } else if header.status == StatusCode::RESET_CONTENT {
+                header.set_content_length(0)?;
+            }
+        }
+        let end = end || bodyless;
         let resp = Response::from_parts(header.as_owned_parts(), ());
 
         let body_writer = self.send_response.send_response(resp, end).or_err(
@@ -777,6 +795,10 @@ impl HttpSession {
                         .map_err(|e| e.into_down())?;
                     end
                 }
+                // Drain upstream tasks until their own end flag, even when
+                // the downstream stream ended at the headers.
+                HttpTask::Body(_, end) if self.ended => end,
+                HttpTask::Trailer(_) if self.ended => true,
                 HttpTask::Body(data, end) => match data {
                     Some(d) => {
                         if !d.is_empty() {
@@ -1756,6 +1778,72 @@ mod test {
 
         drop(connection);
         client.await.unwrap();
+    }
+
+    #[rstest::rstest]
+    #[case(Method::HEAD, 404, Some("7"))]
+    #[case(Method::GET, 204, None)]
+    #[case(Method::GET, 205, Some("0"))]
+    #[case(Method::GET, 304, Some("7"))]
+    #[tokio::test]
+    async fn bodyless_responses_end_at_headers(
+        #[case] method: Method,
+        #[case] status: u16,
+        #[case] expected_length: Option<&'static str>,
+    ) {
+        let (client, server) = duplex(65536);
+        let (h2, client_conn) = h2::client::handshake(client).await.unwrap();
+        tokio::spawn(client_conn);
+        let mut h2 = h2.ready().await.unwrap();
+        let request = Request::builder()
+            .method(method)
+            .uri("https://www.example.com/")
+            .body(())
+            .unwrap();
+        let (response, _) = h2.send_request(request, true).unwrap();
+
+        let mut connection = handshake(Box::new(server), None).await.unwrap();
+        let digest = Arc::new(Digest::default());
+        let Some(H2Accept::Session(mut session)) =
+            HttpSession::from_h2_conn(&mut connection, digest)
+                .await
+                .unwrap()
+        else {
+            panic!("expected a session");
+        };
+        let mut header = ResponseHeader::build(status, None).unwrap();
+        header.set_content_length(7).unwrap();
+        header.insert_header(header::TRAILER, "x-test").unwrap();
+        let done = session
+            .response_duplex_vec(vec![HttpTask::Header(Box::new(header), false)])
+            .await
+            .unwrap();
+        assert!(!done, "upstream still has pending tasks");
+
+        // Drive the connection before supplying any body or trailer tasks.
+        let response = tokio::select! {
+            response = response => response.unwrap(),
+            _ = connection.accept() => panic!("unexpected connection event"),
+        };
+        assert_eq!(response.status(), status);
+        assert!(response.body().is_end_stream());
+        assert_eq!(
+            response.headers().get(header::CONTENT_LENGTH),
+            expected_length.map(HeaderValue::from_static).as_ref()
+        );
+        assert!(!response.headers().contains_key(header::TRAILER));
+
+        let mut trailers = HeaderMap::new();
+        trailers.insert("x-test", HeaderValue::from_static("ignored"));
+        let done = session
+            .response_duplex_vec(vec![
+                HttpTask::Body(Some(Bytes::from_static(b"ignored")), false),
+                HttpTask::Trailer(Some(Box::new(trailers))),
+            ])
+            .await
+            .unwrap();
+        assert!(done);
+        assert_eq!(session.body_bytes_sent(), 0);
     }
 
     #[tokio::test]
