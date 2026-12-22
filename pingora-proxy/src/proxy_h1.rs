@@ -102,6 +102,7 @@ where
 
         session.as_mut().enable_retry_buffering();
 
+        let h2_downstream = session.downstream_session.is_http2();
         // start bi-directional streaming
         let ret = tokio::try_join!(
             self.proxy_handle_downstream(
@@ -111,7 +112,7 @@ where
                 ctx,
                 &mut downstream_custom_message_writer
             ),
-            self.proxy_handle_upstream(client_session, tx_upstream, rx_downstream),
+            self.proxy_handle_upstream(client_session, tx_upstream, rx_downstream, h2_downstream),
         );
 
         if let Some(custom_session) = session.downstream_session.as_custom_mut() {
@@ -189,6 +190,7 @@ where
         client_session: &mut HttpSessionV1,
         tx: mpsc::Sender<HttpTask>,
         mut rx: mpsc::Receiver<HttpTask>,
+        h2_downstream: bool,
     ) -> Result<bool>
     where
         SV: ProxyHttp + Send + Sync,
@@ -204,7 +206,7 @@ where
             tokio::select! {
                 // If the downstream ended at the headers, an unfinished response
                 // can block forever. The unread bytes preclude connection reuse.
-                _ = tx.closed(), if request_done && !response_done && !upgraded => {
+                _ = tx.closed(), if h2_downstream && request_done && !response_done && !upgraded => {
                     return Ok(false);
                 }
                 res = client_session.read_response_task(), if !response_done => {
@@ -233,7 +235,7 @@ where
                             // the closure, then exit.
                             if result.is_err() && !client_session.was_upgraded() {
                                 // A completed downstream may close the pipe mid-read.
-                                if request_done {
+                                if h2_downstream && request_done {
                                     return Ok(false);
                                 }
                                 result?;
@@ -358,7 +360,7 @@ where
          * Usually there is no request body to read for cacheable request
          */
         while !downstream_state.is_done()
-            || (!response_state.is_done() && !session.h2_delivery_complete())
+            || !response_state.is_done()
             || downstream_custom_read && !downstream_state.is_errored()
             || downstream_custom_write
         {
@@ -495,7 +497,7 @@ where
 
                         // set to downstream
                         let upgraded = session.was_upgraded();
-                        let response_done = session.write_response_tasks(filtered_tasks).await?;
+                        let response_done = session.write_http_response_tasks(filtered_tasks).await?;
                         if !upgraded && session.was_upgraded() && downstream_state.can_poll() {
                             // just upgraded, the downstream state should be reset to continue to
                             // poll body

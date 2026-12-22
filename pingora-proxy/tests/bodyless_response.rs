@@ -45,7 +45,7 @@ impl ProxyHttp for TestProxy {
 }
 
 #[tokio::test]
-async fn bodyless_response_cancels_stalled_upstream_after_upload() {
+async fn bodyless_response_releases_empty_requests_and_preserves_uploads() {
     for (method, status, upload) in [("HEAD", 200, false), ("POST", 204, true)] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy = Arc::new(http_proxy(
@@ -75,22 +75,35 @@ async fn bodyless_response_cancels_stalled_upstream_after_upload() {
             let mut origin = h2::server::handshake(stream).await.unwrap();
             let (request, mut respond) = origin.accept().await.unwrap().unwrap();
             tokio::spawn(async move { origin.accept().await });
-            // Leave the response open until the proxy cancels it.
             let headers = http::Response::builder().status(status).body(()).unwrap();
             let mut body = respond.send_response(headers, false).unwrap();
             let response = response.await.unwrap();
             assert_eq!(response.status(), status);
-            assert!(response.body().is_end_stream());
+            assert_eq!(response.body().is_end_stream(), !upload);
             if upload {
+                // The origin can consume the upload even after its early response.
                 writer
                     .send_data(Bytes::from_static(b"upload"), true)
                     .unwrap();
-                assert_eq!(request.into_body().data().await.unwrap().unwrap(), "upload");
+                let mut incoming = request.into_body();
+                assert_eq!(incoming.data().await.unwrap().unwrap(), "upload");
+                assert!(incoming.data().await.is_none());
+                body.send_data(Bytes::from_static(b"ignored"), false)
+                    .unwrap();
+                let mut trailers = http::HeaderMap::new();
+                trailers.insert("x-test", http::HeaderValue::from_static("ignored"));
+                body.send_trailers(trailers).unwrap();
+                let mut downstream = response.into_body();
+                while let Some(chunk) = downstream.data().await {
+                    assert!(chunk.unwrap().is_empty());
+                }
+                assert!(downstream.trailers().await.unwrap().is_none());
+            } else {
+                let reason = std::future::poll_fn(|cx| body.poll_reset(cx))
+                    .await
+                    .unwrap();
+                assert_eq!(reason, h2::Reason::CANCEL);
             }
-            let reason = std::future::poll_fn(|cx| body.poll_reset(cx))
-                .await
-                .unwrap();
-            assert_eq!(reason, h2::Reason::CANCEL);
         };
         timeout(Duration::from_secs(5), async {
             tokio::join!(request, exchange);

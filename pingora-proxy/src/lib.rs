@@ -640,13 +640,17 @@ impl Session {
         self.downstream_session.response_duplex_vec(tasks).await
     }
 
-    // The H2 writer can send END_STREAM before the upstream finishes. A cache
-    // fill still needs the representation, e.g. a HEAD forwarded as a GET.
-    fn h2_delivery_complete(&self) -> bool {
-        self.downstream_session
-            .as_http2()
-            .is_some_and(|session| session.is_response_complete())
-            && !self.cache.enabled()
+    // Only direct HTTP upstreams can stop on pipe closure. A cache fill or
+    // a queued upload can still need the stream after downstream delivery.
+    async fn write_http_response_tasks(&mut self, tasks: Vec<HttpTask>) -> Result<bool> {
+        let done = self.write_response_tasks(tasks).await?;
+
+        Ok(done
+            || (!self.cache.enabled()
+                && self
+                    .downstream_session
+                    .as_http2()
+                    .is_some_and(|h2| h2.is_body_empty() && h2.is_response_complete())))
     }
 
     /// Mark the upstream headers as modified by caching. This should lead to range filters being

@@ -98,6 +98,7 @@ pub struct HttpSession {
     // Indicate that whether a END_STREAM is already sent
     // in order to tell whether needs to send one extra FRAME when this response finishes
     ended: bool,
+    suppress_body: bool,
     // How many (application, not wire) request body bytes have been read so far.
     body_read: usize,
     // How many (application, not wire) response body bytes have been sent so far.
@@ -149,6 +150,7 @@ impl HttpSession {
                 send_response_body: None,
                 response_written: None,
                 ended: false,
+                suppress_body: false,
                 body_read: 0,
                 body_sent: 0,
                 retry_buffer: None,
@@ -324,8 +326,8 @@ impl HttpSession {
     /// # the `end` flag
     /// `end` marks the end of this session.
     /// If the `end` flag is set, no more header or body can be sent to the client.
-    /// HEAD responses and statuses 204, 205 and 304 end at the headers,
-    /// except for successful CONNECT tunnels.
+    /// Bodyless responses end at the headers for empty requests. During an
+    /// upload, discard response content but honor the caller's end flag.
     pub fn write_response_header(
         &mut self,
         mut header: Box<ResponseHeader>,
@@ -359,25 +361,24 @@ impl HttpSession {
         header.remove_header(&HeaderName::from_static("keep-alive"));
         header.remove_header(&HeaderName::from_static("proxy-connection"));
 
-        // A streaming upstream may leave the stream open even when the final
-        // response cannot carry content. HEAD and 304 can describe the length
-        // of the selected representation (RFC 9110 §8.6).
-        let tunnel =
-            self.request_header.method == http::Method::CONNECT && header.status.is_success();
-        let bodyless = self.request_header.method == http::Method::HEAD
-            || matches!(header.status.as_u16(), 204 | 205 | 304);
-        if tunnel {
-            // Successful CONNECT switches to tunnel data (RFC 9113 section 8.5).
+        // A successful CONNECT carries tunnel data even for 204 and 205.
+        let method = &self.request_header.method;
+        let tunnel = *method == http::Method::CONNECT && header.status.is_success();
+        let bodyless = !tunnel
+            && (*method == http::Method::HEAD || matches!(header.status.as_u16(), 204 | 205 | 304));
+        if tunnel || header.status == http::StatusCode::NO_CONTENT {
             header.remove_header(&header::CONTENT_LENGTH);
-        } else if bodyless {
+        }
+        if bodyless {
+            // HEAD and 304 may describe the selected representation (RFC 9110 §8.6).
             header.remove_header(&header::TRAILER);
-            if header.status == http::StatusCode::NO_CONTENT {
-                header.remove_header(&header::CONTENT_LENGTH);
-            } else if header.status == http::StatusCode::RESET_CONTENT {
+            if header.status == http::StatusCode::RESET_CONTENT {
                 header.set_content_length(0)?;
             }
         }
-        let end = end || (bodyless && !tunnel);
+        // Keep an in-flight upload coupled to upstream completion. Ending the
+        // response early can cause the client to stop sending the request.
+        let end = end || (bodyless && self.is_body_empty());
         let resp = Response::from_parts(header.as_owned_parts(), ());
 
         let body_writer = self.send_response.send_response(resp, end).or_err(
@@ -385,6 +386,7 @@ impl HttpSession {
             "while writing h2 response to downstream",
         )?;
 
+        self.suppress_body = bodyless;
         self.response_written = Some(header);
         self.send_response_body = Some(body_writer);
         self.ended = self.ended || end;
@@ -406,6 +408,9 @@ impl HttpSession {
     }
 
     async fn do_write_body(&mut self, data: Bytes, end: bool) -> Result<()> {
+        if self.suppress_body {
+            return if end { self.finish() } else { Ok(()) };
+        }
         if self.ended {
             // NOTE: in h1, we also track to see if content-length matches the data
             // We have not tracked that in h2
@@ -429,6 +434,9 @@ impl HttpSession {
 
     /// Write response trailers to the client, this also closes the stream.
     pub fn write_trailers(&mut self, trailers: HeaderMap) -> Result<()> {
+        if self.suppress_body {
+            return self.finish();
+        }
         if self.ended {
             warn!("Tried to write trailers after end of stream, dropping them");
             return Ok(());
@@ -488,10 +496,6 @@ impl HttpSession {
                         .map_err(|e| e.into_down())?;
                     end
                 }
-                // Keep draining upstream tasks until their own end flag, even
-                // when the downstream stream ended at the headers.
-                HttpTask::Body(_, end) if self.ended => end,
-                HttpTask::Trailer(_) if self.ended => true,
                 HttpTask::Body(data, end) => match data {
                     Some(d) => {
                         if !d.is_empty() {
