@@ -453,7 +453,7 @@ where
                             continue;
                         }
 
-                        let response_done = session.write_http_response_tasks(filtered_tasks).await?;
+                        let response_done = session.write_proxy_tasks(filtered_tasks,true).await?;
                         if session.was_upgraded() {
                             // it is very weird if the downstream session decides to upgrade
                             // since the client h2 session cannot, return an error on this case

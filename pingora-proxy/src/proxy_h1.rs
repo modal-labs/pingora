@@ -497,7 +497,7 @@ where
 
                         // set to downstream
                         let upgraded = session.was_upgraded();
-                        let response_done = session.write_http_response_tasks(filtered_tasks).await?;
+                        let response_done = session.write_proxy_tasks(filtered_tasks,true).await?;
                         if !upgraded && session.was_upgraded() && downstream_state.can_poll() {
                             // just upgraded, the downstream state should be reset to continue to
                             // poll body

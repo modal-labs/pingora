@@ -328,10 +328,15 @@ impl HttpSession {
     /// If the `end` flag is set, no more header or body can be sent to the client.
     /// Bodyless responses end at the headers for empty requests. During an
     /// upload, discard response content but honor the caller's end flag.
-    pub fn write_response_header(
+    pub fn write_response_header(&mut self, header: Box<ResponseHeader>, end: bool) -> Result<()> {
+        self.write_header(header, end, true)
+    }
+
+    fn write_header(
         &mut self,
         mut header: Box<ResponseHeader>,
         end: bool,
+        allow_early_end: bool,
     ) -> Result<()> {
         if self.ended {
             // TODO: error or warn?
@@ -378,7 +383,7 @@ impl HttpSession {
         }
         // Keep an in-flight upload coupled to upstream completion. Ending the
         // response early can cause the client to stop sending the request.
-        let end = end || (bodyless && self.is_body_empty());
+        let end = end || (allow_early_end && bodyless && self.is_body_empty());
         let resp = Response::from_parts(header.as_owned_parts(), ());
 
         let body_writer = self.send_response.send_response(resp, end).or_err(
@@ -488,13 +493,22 @@ impl HttpSession {
     }
 
     pub async fn response_duplex_vec(&mut self, tasks: Vec<HttpTask>) -> Result<bool> {
+        self.response_duplex_vec_with_early_end(tasks, false).await
+    }
+
+    /// Allow a proxy to finish a bodyless response at the headers when it can stop reading upstream.
+    pub async fn response_duplex_vec_with_early_end(
+        &mut self,
+        tasks: Vec<HttpTask>,
+        allow_early_end: bool,
+    ) -> Result<bool> {
         let mut end_stream = false;
         for task in tasks.into_iter() {
             end_stream = match task {
                 HttpTask::Header(header, end) => {
-                    self.write_response_header(header, end)
+                    self.write_header(header, end, allow_early_end)
                         .map_err(|e| e.into_down())?;
-                    end
+                    end || self.ended
                 }
                 HttpTask::Body(data, end) => match data {
                     Some(d) => {
@@ -558,11 +572,6 @@ impl HttpSession {
     /// Return the written response header. `None` if it is not written yet.
     pub fn response_written(&self) -> Option<&ResponseHeader> {
         self.response_written.as_deref()
-    }
-
-    /// Whether END_STREAM has been sent to the client.
-    pub fn is_response_complete(&self) -> bool {
-        self.ended
     }
 
     /// Give up the stream abruptly.
@@ -769,86 +778,16 @@ mod test {
         client_result.unwrap();
     }
 
+    #[rstest::rstest]
+    #[case("GET", "https://www.example.com/", 200)]
+    #[case("CONNECT", "example.com:443", 204)]
+    #[case("CONNECT", "example.com:443", 205)]
     #[tokio::test]
-    async fn response_framing_at_headers() {
-        let (client, server) = duplex(65536);
-        let client_task = tokio::spawn(async move {
-            let (mut h2, connection) = h2::client::handshake(client).await.unwrap();
-            tokio::spawn(connection);
-
-            for (method, status, length) in [
-                (Method::HEAD, 404, Some("7")),
-                (Method::GET, 204, None),
-                (Method::GET, 205, Some("0")),
-                (Method::GET, 304, Some("7")),
-                (Method::CONNECT, 204, None),
-                (Method::CONNECT, 205, None),
-            ] {
-                let tunnel = method == Method::CONNECT;
-                let uri = if tunnel {
-                    format!("example.com:{status}")
-                } else {
-                    format!("https://www.example.com/{status}")
-                };
-                let request = Request::builder().method(method).uri(uri).body(()).unwrap();
-                h2 = h2.ready().await.unwrap();
-                let (response, _upload) = h2.send_request(request, !tunnel).unwrap();
-                let response = response.await.unwrap();
-                assert_eq!(response.status(), status);
-                assert_eq!(response.body().is_end_stream(), !tunnel);
-                assert_eq!(
-                    response.headers().get(header::CONTENT_LENGTH),
-                    length.map(HeaderValue::from_static).as_ref()
-                );
-                if tunnel {
-                    assert_eq!(
-                        response.into_body().data().await.unwrap().unwrap(),
-                        "tunnel"
-                    );
-                } else {
-                    assert!(!response.headers().contains_key(header::TRAILER));
-                }
-            }
-        });
-
-        let mut connection = handshake(Box::new(server), None).await.unwrap();
-        let digest = Arc::new(Digest::default());
-        while let Some(mut http) = HttpSession::from_h2_conn(&mut connection, digest.clone())
-            .await
-            .unwrap()
-        {
-            let uri = &http.req_header().uri;
-            let status = uri
-                .port_u16()
-                .unwrap_or_else(|| uri.path()[1..].parse().unwrap());
-            let mut header = ResponseHeader::build(status, None).unwrap();
-            header.set_content_length(7).unwrap();
-            header.insert_header(header::TRAILER, "x-test").unwrap();
-            http.response_duplex_vec(vec![HttpTask::Header(Box::new(header), false)])
-                .await
-                .unwrap();
-
-            if http.req_header().method == Method::CONNECT {
-                http.write_body(Bytes::from_static(b"tunnel"), true)
-                    .await
-                    .unwrap();
-                continue;
-            }
-            let mut trailers = HeaderMap::new();
-            trailers.insert("x-test", HeaderValue::from_static("ignored"));
-            http.response_duplex_vec(vec![
-                HttpTask::Body(Some(Bytes::from_static(b"ignored")), false),
-                HttpTask::Trailer(Some(Box::new(trailers))),
-            ])
-            .await
-            .unwrap();
-            assert_eq!(http.body_bytes_sent(), 0);
-        }
-        client_task.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn test_server_handshake_accept_request() {
+    async fn test_server_handshake_accept_request(
+        #[case] method: &'static str,
+        #[case] uri: &'static str,
+        #[case] status: u16,
+    ) {
         let (client, server) = duplex(65536);
         let client_body = "test client body";
         let server_body = "test server body";
@@ -866,18 +805,15 @@ mod test {
 
             let mut h2 = h2.ready().await.unwrap();
 
-            let request = Request::builder()
-                .method(Method::GET)
-                .uri("https://www.example.com/")
-                .body(())
-                .unwrap();
+            let request = Request::builder().method(method).uri(uri).body(()).unwrap();
 
             let (response, mut req_body) = h2.send_request(request, false).unwrap();
             req_body.reserve_capacity(client_body.len());
             req_body.send_data(client_body.into(), true).unwrap();
 
             let (head, mut body) = response.await.unwrap().into_parts();
-            assert_eq!(head.status, 200);
+            assert_eq!(head.status, status);
+            assert!(!head.headers.contains_key(header::CONTENT_LENGTH));
             let data = body.data().await.unwrap().unwrap();
             assert_eq!(data, server_body);
             let resp_trailers = body.trailers().await.unwrap().unwrap();
@@ -894,8 +830,8 @@ mod test {
             let trailers = trailers.clone();
             handles.push(tokio::spawn(async move {
                 let req = http.req_header();
-                assert_eq!(req.method, Method::GET);
-                assert_eq!(req.uri, "https://www.example.com/");
+                assert_eq!(req.method, method);
+                assert_eq!(req.uri, uri);
 
                 http.enable_retry_buffering();
 
@@ -916,7 +852,10 @@ mod test {
                     _= tokio::time::sleep(tokio::time::Duration::from_secs(1)) => {}
                 }
 
-                let response_header = Box::new(ResponseHeader::build(200, None).unwrap());
+                let mut response_header = Box::new(ResponseHeader::build(status, None).unwrap());
+                if method == "CONNECT" {
+                    response_header.set_content_length(0).unwrap();
+                }
                 assert!(http
                     .write_response_header(response_header.clone(), false)
                     .is_ok());

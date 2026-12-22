@@ -585,7 +585,15 @@ impl Session {
             .await
     }
 
-    pub async fn write_response_tasks(&mut self, mut tasks: Vec<HttpTask>) -> Result<bool> {
+    pub async fn write_response_tasks(&mut self, tasks: Vec<HttpTask>) -> Result<bool> {
+        self.write_proxy_tasks(tasks, false).await
+    }
+
+    async fn write_proxy_tasks(
+        &mut self,
+        mut tasks: Vec<HttpTask>,
+        http_upstream: bool,
+    ) -> Result<bool> {
         let mut seen_upgraded = self.was_upgraded();
         for task in tasks.iter_mut() {
             match task {
@@ -637,20 +645,15 @@ impl Session {
                 _ => { /* Failed */ }
             }
         }
+        // A cache fill or queued upload still needs the upstream stream.
+        let allow_early_end = http_upstream && !self.cache.enabled();
+
+        if let HttpSession::H2(h2) = self.downstream_session.as_mut() {
+            return h2
+                .response_duplex_vec_with_early_end(tasks, allow_early_end)
+                .await;
+        }
         self.downstream_session.response_duplex_vec(tasks).await
-    }
-
-    // Only direct HTTP upstreams can stop on pipe closure. A cache fill or
-    // a queued upload can still need the stream after downstream delivery.
-    async fn write_http_response_tasks(&mut self, tasks: Vec<HttpTask>) -> Result<bool> {
-        let done = self.write_response_tasks(tasks).await?;
-
-        Ok(done
-            || (!self.cache.enabled()
-                && self
-                    .downstream_session
-                    .as_http2()
-                    .is_some_and(|h2| h2.is_body_empty() && h2.is_response_complete())))
     }
 
     /// Mark the upstream headers as modified by caching. This should lead to range filters being
