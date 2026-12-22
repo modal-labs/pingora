@@ -280,6 +280,14 @@ where
         /* duplex mode, wait for either to complete */
         while !request_done || !response_done {
             tokio::select! {
+                // If the downstream ended at the headers, an unfinished response
+                // can block forever. The unread bytes preclude connection reuse.
+                _ = tx.closed(), if request_done && !response_done && !upgraded => {
+                    if !PipeState::is_downstream_complete(pipe_state.load(Ordering::Acquire)) {
+                        return Error::e_explain(InternalError, "upstream response pipe closed unexpectedly");
+                    }
+                    return Ok(false);
+                }
                 res = client_session.read_response_task(), if !response_done => {
                     match res {
                         Ok(task) => {
@@ -582,7 +590,7 @@ where
          * Usually there is no request body to read for cacheable request
          */
         while !downstream_state.is_done()
-            || !session.response_work_done(&response_state)
+            || (!session.response_work_done(&response_state) && !session.h2_delivery_complete())
             || downstream_custom_read && !downstream_state.is_errored()
             || downstream_custom_write && !session.downstream_abandoned_during_cache_fill()
         {

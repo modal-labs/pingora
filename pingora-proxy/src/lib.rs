@@ -1177,6 +1177,15 @@ where
         self.downstream_session.response_duplex_vec(tasks).await
     }
 
+    // The H2 writer can send END_STREAM before the upstream finishes. A cache
+    // fill still needs the representation, e.g. a HEAD forwarded as a GET.
+    fn h2_delivery_complete(&self) -> bool {
+        self.downstream_session
+            .as_http2()
+            .is_some_and(|session| session.is_response_complete())
+            && !self.cache.is_cache_admission_active()
+    }
+
     /// Mark the upstream headers as modified by caching. This should lead to range filters being
     /// skipped when responding to the downstream.
     pub fn mark_upstream_headers_mutated_for_cache(&mut self) {

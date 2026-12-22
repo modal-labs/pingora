@@ -634,8 +634,8 @@ impl HttpSession {
     /// # the `end` flag
     /// `end` marks the end of this session.
     /// If the `end` flag is set, no more header or body can be sent to the client.
-    /// Final responses to HEAD and responses with status 204, 205 or 304
-    /// always end at the headers.
+    /// HEAD responses and statuses 204, 205 and 304 end at the headers,
+    /// except for successful CONNECT tunnels.
     pub fn write_response_header(
         &mut self,
         mut header: Box<ResponseHeader>,
@@ -671,12 +671,17 @@ impl HttpSession {
 
         // A streaming upstream can leave a bodyless response open. Preserve
         // representation lengths on HEAD and 304 (RFC 9110 section 8.6).
+        let tunnel =
+            self.request_header.method == http::Method::CONNECT && header.status.is_success();
         let bodyless = self.request_header.method == http::Method::HEAD
             || matches!(
                 header.status,
                 StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT | StatusCode::NOT_MODIFIED
             );
-        if bodyless {
+        if tunnel {
+            // Successful CONNECT switches to tunnel data (RFC 9113 section 8.5).
+            header.remove_header(&header::CONTENT_LENGTH);
+        } else if bodyless {
             header.remove_header(&header::TRAILER);
             if header.status == StatusCode::NO_CONTENT {
                 header.remove_header(&header::CONTENT_LENGTH);
@@ -684,7 +689,7 @@ impl HttpSession {
                 header.set_content_length(0)?;
             }
         }
-        let end = end || bodyless;
+        let end = end || (bodyless && !tunnel);
         let resp = Response::from_parts(header.as_owned_parts(), ());
 
         let body_writer = self.send_response.send_response(resp, end).or_err(
@@ -1785,8 +1790,10 @@ mod test {
     #[case(Method::GET, 204, None)]
     #[case(Method::GET, 205, Some("0"))]
     #[case(Method::GET, 304, Some("7"))]
+    #[case(Method::CONNECT, 204, None)]
+    #[case(Method::CONNECT, 205, None)]
     #[tokio::test]
-    async fn bodyless_responses_end_at_headers(
+    async fn response_framing_at_headers(
         #[case] method: Method,
         #[case] status: u16,
         #[case] expected_length: Option<&'static str>,
@@ -1795,12 +1802,17 @@ mod test {
         let (h2, client_conn) = h2::client::handshake(client).await.unwrap();
         tokio::spawn(client_conn);
         let mut h2 = h2.ready().await.unwrap();
+        let tunnel = method == Method::CONNECT;
         let request = Request::builder()
             .method(method)
-            .uri("https://www.example.com/")
+            .uri(if tunnel {
+                "example.com:443"
+            } else {
+                "https://www.example.com/"
+            })
             .body(())
             .unwrap();
-        let (response, _) = h2.send_request(request, true).unwrap();
+        let (response, _upload) = h2.send_request(request, !tunnel).unwrap();
 
         let mut connection = handshake(Box::new(server), None).await.unwrap();
         let digest = Arc::new(Digest::default());
@@ -1826,11 +1838,23 @@ mod test {
             _ = connection.accept() => panic!("unexpected connection event"),
         };
         assert_eq!(response.status(), status);
-        assert!(response.body().is_end_stream());
+        assert_eq!(response.body().is_end_stream(), !tunnel);
         assert_eq!(
             response.headers().get(header::CONTENT_LENGTH),
             expected_length.map(HeaderValue::from_static).as_ref()
         );
+        if tunnel {
+            session
+                .write_body(Bytes::from_static(b"tunnel"), true)
+                .await
+                .unwrap();
+            let mut body = response.into_body();
+            tokio::select! {
+                data = body.data() => assert_eq!(data.unwrap().unwrap(), "tunnel"),
+                _ = connection.accept() => panic!("unexpected connection event"),
+            }
+            return;
+        }
         assert!(!response.headers().contains_key(header::TRAILER));
 
         let mut trailers = HeaderMap::new();
