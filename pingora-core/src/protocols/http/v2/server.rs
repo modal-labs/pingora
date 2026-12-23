@@ -39,7 +39,7 @@ use crate::protocols::http::HttpTask;
 use crate::protocols::{Digest, SocketAddr, Stream};
 use crate::{Error, ErrorType, OrErr, Result};
 
-const BODY_BUF_LIMIT: usize = 1024 * 64;
+const BODY_BUF_LIMIT: usize = 1024 * 1024;
 
 type H2Connection<S> = server::Connection<S, Bytes>;
 
